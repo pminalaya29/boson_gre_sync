@@ -28,6 +28,11 @@ class StockPicking(models.Model):
         self._boson_sync_dispatch()
         return result
 
+    def _boson_record_handover(self, incident=False):
+        result = super()._boson_record_handover(incident=incident)
+        self._boson_sync_dispatch()
+        return result
+
     def _boson_sync_dispatch_payload(self):
         self.ensure_one()
         gre = self.boson_gre_id
@@ -55,6 +60,54 @@ class StockPicking(models.Model):
             "carrier_delivered_at": _utc(self.boson_carrier_delivered_at),
             "carrier_delivered_by": self.boson_carrier_delivered_by_id.name or "",
             "gre": {"identity": identity, "stage": gre.ui_stage} if identity else None,
+            "tramos": self._boson_sync_tramos_payload(),
+        }
+
+    @staticmethod
+    def _boson_sync_gre_identity(gre):
+        if not gre or not gre.number:
+            return None
+        return {
+            "ruc": (gre.company_id.vat or "").strip(),
+            "document_type": gre.sunat_document_type or "09",
+            "series": gre.series,
+            "number": gre.number,
+        }
+
+    def _boson_sync_tramos_payload(self):
+        """V5: modalidad, cumplimiento documentario, entrega física y tramos con sus
+        documentos (N:M). Solo con transporte por tramos; si no, None (como antes)."""
+        self.ensure_one()
+        if not self.boson_dispatch_mode:
+            return None
+        stages = []
+        for stage in self.boson_dispatch_stage_ids.sorted("sequence"):
+            stages.append({
+                "sequence": stage.sequence,
+                "origin": stage.origin_partner_id.display_name or "",
+                "destination": stage.destination_partner_id.display_name or "",
+                "transport_mode": stage.transport_mode or "",
+                "carrier": stage.carrier_partner_id.display_name or "",
+                "state": stage.state or "",
+                "documents": [
+                    {
+                        "type": doc.document_type,
+                        "reference": doc.reference or (doc.gre_id.name if doc.gre_id else ""),
+                        "gre": self._boson_sync_gre_identity(doc.gre_id),
+                    }
+                    for doc in stage.document_ids
+                ],
+            })
+        return {
+            "mode": self.boson_dispatch_mode,
+            "doc_compliance": self.boson_doc_compliance or "",
+            "transport_authorized": bool(self.boson_transport_authorized),
+            "exemption_document": self.boson_exemption_document_name or "",
+            "exemption_print_delivered_at": _utc(self.boson_exemption_print_delivered_at),
+            "physical_handover_at": _utc(self.boson_physical_handover_at),
+            "physical_handover_by": self.boson_physical_handover_by_id.name or "",
+            "handover_incident": self.boson_handover_incident or "",
+            "stages": stages,
         }
 
     def _boson_sync_dispatch(self, event_type=DISPATCH_EVENT):
@@ -64,7 +117,9 @@ class StockPicking(models.Model):
         store_code = SyncEvent._get_store_code()
         sent = 0
         for picking in self.sudo():
-            if picking.state != "done" or not picking.boson_dispatch_authorization_state:
+            if picking.state != "done" or not (
+                picking.boson_dispatch_authorization_state or picking.boson_dispatch_mode
+            ):
                 continue
             try:
                 with self.env.cr.savepoint():
@@ -100,7 +155,7 @@ class StockPicking(models.Model):
             [
                 ("id", ">", last_id),
                 ("state", "=", "done"),
-                ("boson_dispatch_authorization_state", "!=", False),
+                "|", ("boson_dispatch_authorization_state", "!=", False), ("boson_dispatch_mode", "!=", False),
                 ("boson_gre_sync_revision", "=", 0),
             ],
             order="id asc",
